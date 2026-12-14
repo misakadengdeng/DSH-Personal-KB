@@ -33,6 +33,7 @@ const LIMITS = {
 
 const ROUTE_METHODS = {
   '/stats': ['GET'],
+  '/last-injection': ['GET'],
   '/list': ['GET'],
   '/config': ['GET', 'POST'],
   '/save': ['POST'],
@@ -566,6 +567,54 @@ export class KnowledgeBaseStore {
     return { revision: digest(text), doc: { ...doc, version: doc.version ?? 1, entries } };
   }
 
+  _backupZoneFile(zone) {
+    const file = this.files[zone];
+    if (!fs.existsSync(file)) return;
+    try {
+      const dir = path.join(this.dataDir, 'backups');
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + Math.random().toString(36).slice(2, 8);
+      fs.copyFileSync(file, path.join(dir, zone + '-' + stamp + '.json'));
+      const all = fs.readdirSync(dir).filter((f) => f.startsWith(zone + '-') && f.endsWith('.json')).sort();
+      for (const old of all.slice(0, Math.max(0, all.length - 10))) {
+        try { fs.unlinkSync(path.join(dir, old)); } catch { /* ignore */ }
+      }
+    } catch { /* 备份失败不阻断写入 */ }
+  }
+
+  listBackups(zone) {
+    const z = String(zone ?? '').trim();
+    if (!VALID_ZONES.has(z)) return [];
+    try {
+      return fs.readdirSync(path.join(this.dataDir, 'backups'))
+        .filter((f) => f.startsWith(z + '-') && f.endsWith('.json')).sort();
+    } catch { return []; }
+  }
+
+  restoreBackup(zone, fileName) {
+    const z = String(zone ?? '').trim();
+    if (!VALID_ZONES.has(z)) return { ok: false, error: '无效的分区: ' + z };
+    const name = path.basename(String(fileName ?? ''));
+    if (!name || !name.startsWith(z + '-') || !name.endsWith('.json')) {
+      return { ok: false, error: '备份文件名不合法' };
+    }
+    const src = path.join(this.dataDir, 'backups', name);
+    if (!fs.existsSync(src)) return { ok: false, error: '备份不存在: ' + name };
+    const lock = this.files[z] + '.writer.lock';
+    let fd;
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fd = fs.openSync(lock, 'wx');
+      fs.copyFileSync(src, this.files[z]);
+      this.reload();
+      return { ok: true, restored: name };
+    } catch (err) {
+      return { ok: false, error: err.code === 'EEXIST' ? '写锁占用，请检查其他实例或残留写锁' : '恢复失败 ' + (err.code || (err.message || 'UNKNOWN')) };
+    } finally {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lock); } catch {} }
+    }
+  }
+
   _commitZoneEntries(zone, nextEntries) {
     const file = this.files[zone];
     const lock = file + '.writer.lock';
@@ -578,6 +627,7 @@ export class KnowledgeBaseStore {
       catch (err) { if (err.code !== 'ENOENT') throw err; }
       if (rev !== this.revisions[zone]) return { ok: false, error: '磁盘内容已变化，请重新加载插件后再保存' };
       const doc = { ...this.rawDocs[zone], entries: nextEntries };
+      this._backupZoneFile(zone);
       const nextRevision = digest(JSON.stringify(doc, null, 2) + '\n');
       atomicWriteJsonSync(file, doc);
       this.rawDocs[zone] = doc;
@@ -1280,6 +1330,13 @@ export function apply(ctx, config = {}) {
     config.settingsFile || path.join(store.dataDir, 'settings.json')
   );
 
+  // 最近一次自动注入的可观测记录（只记词条名与字数，不记正文）
+  let lastInjection = null;
+  try {
+    const lastPath = path.join(store.dataDir, 'last-injection.json');
+    if (fs.existsSync(lastPath)) lastInjection = JSON.parse(fs.readFileSync(lastPath, 'utf8'));
+  } catch { /* ignore */ }
+
   const guardToolZone = (rawZone) => {
     const z = norm(rawZone);
     const cfg = settings.read();
@@ -1406,6 +1463,9 @@ export function apply(ctx, config = {}) {
   ctx.webServer.register({
     kind: 'prefix',
     path: '/api/private-kb',
+    // DSH WebServer 的 route auth 默认就是 'required'：宿主 Connection 先做来源检查 + 凭据认证（未认证 401）
+    // 显式写出，作为接入宿主统一鉴权的声明
+    auth: 'required',
     handler: async (req, res) => {
       // 1. Host 校验（防 DNS Rebinding）
       const hostUrl = parseValidLocalHost(req.headers?.host);
@@ -1418,7 +1478,8 @@ export function apply(ctx, config = {}) {
         return sendJson(res, 403, { ok: false, error: '禁止跨源请求' });
       }
 
-      // 宿主鉴权接入点：若 DSH webServer 未来暴露统一会话/Token 鉴权中间件，可在此处校验 req
+      // 宿主鉴权：上面的 auth: 'required' 由 DSH WebServer 执行（未认证请求到不了 handler）；
+      // 这里的 Host/Origin 是插件层的第二道防线（同源 / 防 DNS Rebinding）
 
       const pathname = (req.url ?? '').split('?')[0];
       const route = (pathname.startsWith('/api/private-kb') ? pathname.slice('/api/private-kb'.length) : pathname) || '/';
@@ -1449,6 +1510,10 @@ export function apply(ctx, config = {}) {
 
         if (route === '/stats') {
           return sendJson(res, 200, store.getStats());
+        }
+
+        if (route === '/last-injection') {
+          return sendJson(res, 200, { ok: true, last: lastInjection });
         }
 
         if (route === '/list') {
@@ -1550,10 +1615,23 @@ export function apply(ctx, config = {}) {
         const alwaysHits = store.getAlwaysInject(zones, MAX_ALWAYS_INJECT);
         const hits = findHits(text, zones, store);
         if (alwaysHits.length === 0 && hits.length === 0) return '';
-        return renderInjection(cfg.injectStrength, hits, includePrivate, {
+        const rendered = renderInjection(cfg.injectStrength, hits, includePrivate, {
           kbName: cfg.kbName,
           alwaysHits,
         });
+        try {
+          const seen = new Set();
+          const entries = [];
+          for (const e of [...alwaysHits, ...hits]) {
+            const key = e.zone + '::' + e.name;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            entries.push({ zone: e.zone, type: e.type, name: e.name });
+          }
+          lastInjection = { at: new Date().toISOString(), strength: cfg.injectStrength, chars: rendered.length, entries };
+          fs.writeFileSync(path.join(store.dataDir, 'last-injection.json'), JSON.stringify(lastInjection, null, 2), 'utf8');
+        } catch { /* 记录失败不影响注入 */ }
+        return rendered;
       } catch {
         return '';
       }
