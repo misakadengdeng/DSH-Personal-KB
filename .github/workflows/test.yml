@@ -15,3 +15,4 @@ jobs:
       - run: node test-smoke.mjs
       - run: node test-settings.mjs
       - run: node test-inject.mjs
+      - run: node test-backup.mjs

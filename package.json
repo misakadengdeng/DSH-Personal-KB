@@ -1,6 +1,6 @@
 {
   "name": "dsh-private-kb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "本机双分区私人知识库：kb_lookup / kb_list / kb_add 三个工具 + 专属设置页，毫秒级查询，数据全部留在本地。",
   "keywords": [
@@ -22,7 +22,8 @@
   "files": [
     "index.js",
     "client.js",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "sync-memewiki.mjs"
   ],
   "engines": {
     "dsh": ">=0.2.0-rc.2",

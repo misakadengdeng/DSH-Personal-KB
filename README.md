@@ -112,6 +112,16 @@ data/
 | `sync-memewiki.mjs <memes.db>` | 从 memewiki 的 `memes.db` 增量同步梗词条到 `data/kb.json`（只加新、按名去重）；也可用环境变量 `MEMEWIKI_DB` |
 | `test-smoke.mjs` / `test-settings.mjs` / `test-inject.mjs` | 冒烟 / 设置 / 注入测试（冒烟走 `os.tmpdir()`，不碰生产库） |
 
+## 可观测：最近一次自动注入
+
+每轮自动注入后写 `data/last-injection.json`（只记 `at` / `strength` / `chars` / 命中词条的 `zone`、`type`、`name`，不记正文）；`GET /api/private-kb/last-injection` 可读。
+
+## 备份与恢复
+
+- 每次写入 `kb.json` / `kb-yellow.json` 前，旧文件自动复制到 `data/backups/<zone>-<时间戳>.json`（每区保留最近 10 份）
+- 恢复：`store.restoreBackup(zone, 文件名)`（会先取写锁再替换并重载）；或手动把备份文件拷回 `data/kb.json` 后重启 DSH
+- 备份只留在本机 `data/backups/`，不进仓库
+
 ## 数据与隐私
 
 - 插件自身不发任何网络请求；数据只落本地 `data/`
